@@ -14,19 +14,70 @@ var ErrNoSettingsAPI = errors.New("the server has no service settings API; it ne
 
 // Setting names, as the API and .valar.yml spell them.
 const (
-	SettingCPU        = "cpu"
-	SettingMemory     = "memory"
-	SettingHTTP       = "http"
-	SettingMinRunning = "minRunning"
+	SettingCPU            = "cpu"
+	SettingMemory         = "memory"
+	SettingHTTP           = "http"
+	SettingMinRunning     = "minRunning"
+	SettingPort           = "port"
+	SettingProtocol       = "protocol"
+	SettingRequestTimeout = "requestTimeout"
 )
 
 // ServiceSettings is a full set of settings with defaults filled in. CPU is in
 // millicores, Memory in MiB.
 type ServiceSettings struct {
-	CPU        int  `json:"cpu"`
-	Memory     int  `json:"memory"`
-	HTTP       bool `json:"http"`
-	MinRunning int  `json:"minRunning"`
+	CPU            int    `json:"cpu"`
+	Memory         int    `json:"memory"`
+	HTTP           bool   `json:"http"`
+	MinRunning     int    `json:"minRunning"`
+	Port           *int   `json:"port,omitempty"`
+	Protocol       string `json:"protocol,omitempty"`
+	RequestTimeout int    `json:"requestTimeout,omitempty"`
+
+	// Extra keeps settings introduced by newer servers, including large
+	// integers that would lose precision when decoded as float64.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+// plainSettings avoids recursing through the JSON methods below.
+type plainSettings ServiceSettings
+
+func (s *ServiceSettings) UnmarshalJSON(data []byte) error {
+	var known plainSettings
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for _, name := range []string{SettingCPU, SettingMemory, SettingHTTP, SettingMinRunning, SettingProtocol, SettingRequestTimeout} {
+		delete(fields, name)
+	}
+	// A null port means automatic selection. Older servers omit it entirely.
+	if known.Port != nil {
+		delete(fields, SettingPort)
+	}
+	*s = ServiceSettings(known)
+	s.Extra = fields
+	return nil
+}
+
+func (s ServiceSettings) MarshalJSON() ([]byte, error) {
+	data, err := json.Marshal(plainSettings(s))
+	if err != nil || len(s.Extra) == 0 {
+		return data, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	for name, value := range s.Extra {
+		if _, known := fields[name]; !known {
+			fields[name] = value
+		}
+	}
+	return json.Marshal(fields)
 }
 
 // SettingsPatch maps setting names to new values; a nil value resets the
@@ -45,9 +96,11 @@ type Allowance struct {
 }
 
 type SettingsLimits struct {
-	CPU        SettingsBound `json:"cpu"`
-	Memory     SettingsBound `json:"memory"`
-	MinRunning SettingsBound `json:"minRunning"`
+	CPU            SettingsBound `json:"cpu"`
+	Memory         SettingsBound `json:"memory"`
+	MinRunning     SettingsBound `json:"minRunning"`
+	Port           SettingsBound `json:"port,omitzero"`
+	RequestTimeout SettingsBound `json:"requestTimeout,omitzero"`
 	// Budget and RunningInstances are nil on a single-user installation.
 	Budget *struct {
 		Memory Allowance `json:"memory"`

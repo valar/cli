@@ -228,10 +228,15 @@ Deletes the service with its builds, deployments, batch executions, environment,
 ```bash
 valar service settings [service]
 valar service settings set cpu=500 memory=2048 [--service service]
-valar service settings reset memory [--service service]
+valar service settings set port=8081 protocol=http1 requestTimeout=60 [--service service]
+valar service settings reset memory port [--service service]
 ```
 
-`cpu` is in millicores (100 to 2000, in steps of 100) and `memory` in MiB (128 to 4096). `settings` shows each value, whether it was set or is the platform's default, its bounds, and the project's budget; with `--json` it prints the API's response. `reset` returns a setting to its default. A change takes effect with the next deployment, which pins the settings it runs with. Raising `cpu`, `memory` or `minRunning` needs a token with full access (scope `all`), within the project's budget; otherwise the command exits with code 4. A value out of its bounds exits with code 2.
+`cpu` is in millicores (100 to 2000, in steps of 100) and `memory` in MiB (128 to 4096). `settings` shows each value, whether it was set or is the platform's default, its bounds, and the project's budget; with `--json` it prints the API's response. `reset` returns a setting to its default. A change takes effect with the next deployment, which pins the settings it runs with. Raising `cpu`, `memory`, `minRunning` or `requestTimeout` needs a token with full access (scope `all`), within the project's budget; otherwise the command exits with code 4. A value out of its bounds exits with code 2.
+
+On platforms supporting these settings, `port` overrides the port inferred from the image. Use `reset port` to restore automatic selection. `protocol` defaults to `http1`; use `h2c` for cleartext HTTP/2 where available. `requestTimeout` is in seconds (1 to 300, default 10).
+
+For a setting introduced by a newer platform, `set` and `reset` first read the service's settings to check the name. `set` uses the current value's type (integer, boolean or string). The local file schema still checks for known keys.
 
 A push applies the settings declared in `.valar.yml`, next to `skip`:
 
@@ -239,6 +244,9 @@ A push applies the settings declared in `.valar.yml`, next to `skip`:
 deployment:
   cpu: 500
   memory: 512
+  port: 8081
+  protocol: http1
+  requestTimeout: 60
 ```
 
 Before a push that deploys, the declared keys are sent as one change, so the push's deployment runs with them; undeclared settings and settings removed from the file keep their value. With `--no-deploy` or `skip: true` nothing is sent. `http` and `minRunning` are accepted too, but the platform refuses values other than `true` and `0` for now.
