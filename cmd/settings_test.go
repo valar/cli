@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"testing"
@@ -53,6 +54,7 @@ func TestSubmitPush_Settings(t *testing.T) {
 		WantErr   []string
 	}{
 		{Name: "PatchBeforeBuild", Config: settingsConfig, Deploy: true, WantPatch: `{"cpu":500,"memory":512}`},
+		{Name: "NetworkSettings", Config: settingsConfig + "  port: 8081\n  protocol: h2c\n  requestTimeout: 60\n", Deploy: true, WantPatch: `{"cpu":500,"memory":512,"port":8081,"protocol":"h2c","requestTimeout":60}`},
 		{Name: "OnlyDeclared", Config: "project: p\nservice: s\nbuild:\n  constructor: go\ndeployment:\n  memory: 2048\n", Deploy: true, WantPatch: `{"memory":2048}`},
 		{Name: "NothingDeclared", Config: noSettings, Deploy: true},
 		{Name: "NoDeploymentSection", Config: "project: p\nservice: s\nbuild:\n  constructor: go\n", Deploy: true},
@@ -183,6 +185,11 @@ func TestParseSettingAssignments(t *testing.T) {
 	}{
 		{"CPUAndMemory", []string{"cpu=500", "memory=2048"}, `{"cpu":500,"memory":2048}`, ""},
 		{"HTTPAndMinRunning", []string{"http=false", "minRunning=1"}, `{"http":false,"minRunning":1}`, ""},
+		{"Port", []string{"port=8081"}, `{"port":8081}`, ""},
+		{"Protocol", []string{"protocol=h2c"}, `{"protocol":"h2c"}`, ""},
+		{"Timeout", []string{"requestTimeout=60"}, `{"requestTimeout":60}`, ""},
+		{"PortNotInteger", []string{"port=web"}, "", "port must be an integer"},
+		{"TimeoutNotInteger", []string{"requestTimeout=60s"}, "", "requestTimeout must be an integer"},
 		{"Unknown", []string{"disk=10"}, "", `unknown setting "disk"`},
 		{"NotInteger", []string{"cpu=0.5"}, "", "cpu must be an integer"},
 		{"NotBool", []string{"http=maybe"}, "", "http must be true or false"},
@@ -190,7 +197,12 @@ func TestParseSettingAssignments(t *testing.T) {
 		{"Twice", []string{"cpu=500", "cpu=600"}, "", "given twice"},
 	} {
 		t.Run(tc.Name, func(t *testing.T) {
-			patch, err := parseSettingAssignments(tc.Args)
+			patch, err := parseSettings(tc.Args, false, func() (*api.SettingsView, error) {
+				if tc.Name != "Unknown" {
+					t.Fatal("unexpected settings lookup")
+				}
+				return &api.SettingsView{}, nil
+			})
 			if tc.WantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.WantErr) {
 					t.Fatalf("got %v, want an error containing %q", err, tc.WantErr)
@@ -304,6 +316,98 @@ func TestSettingsRefusal_HintOnlyForSettings(t *testing.T) {
 			}
 			if classify(err, kindFailed) != statusKind(tc.Status) {
 				t.Errorf("kind = %v, want %v", classify(err, kindFailed), statusKind(tc.Status))
+			}
+		})
+	}
+}
+
+func TestNetworkSettingsOutput(t *testing.T) {
+	const response = `{"settings":{"cpu":500,"memory":512,"http":true,"minRunning":0,"port":8081,"protocol":"h2c","requestTimeout":60,"zone":"west","keepWarm":false},"explicit":["port","protocol","zone"],"limits":{"requestTimeout":{"min":1,"max":300}}}`
+	client, _ := newFakeAPI(t, map[string]string{"GET " + settingsPath: response})
+	view, err := client.ServiceSettings("p", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := setJSON(t, false)
+	if err := printSettings(stdout, view); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join(strings.Fields(out.String()), " ")
+	for _, row := range []string{"port 8081 set", "protocol h2c set", "requestTimeout 60 default 1-300 seconds", "keepWarm false default zone west set"} {
+		if !strings.Contains(lines, row) {
+			t.Errorf("missing %q in %q", row, lines)
+		}
+	}
+}
+
+func TestDeploymentSettingsJSON(t *testing.T) {
+	for _, settings := range []string{
+		`{"cpu":500,"memory":512,"http":true,"minRunning":0}`,
+		`{"cpu":500,"memory":512,"http":true,"minRunning":0,"port":null,"protocol":"http1","requestTimeout":10}`,
+		`{"cpu":500,"memory":512,"http":true,"minRunning":0,"port":8081,"protocol":"h2c","requestTimeout":60,"future":9007199254740993,"newFlag":false}`,
+	} {
+		var result api.RollbackResult
+		if err := json.Unmarshal([]byte(`{"version":3,"settings":`+settings+`}`), &result); err != nil {
+			t.Fatal(err)
+		}
+		out := new(bytes.Buffer)
+		if err := writeJSON(out, result); err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Settings map[string]json.RawMessage `json:"settings"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var want map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(settings), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.EqualFunc(got.Settings, want, func(a, b json.RawMessage) bool {
+			return bytes.Equal(a, b)
+		}) {
+			t.Errorf("got %s, want settings %s", out, settings)
+		}
+	}
+}
+
+func TestParseSettingsFromNewerServer(t *testing.T) {
+	const response = `{"settings":{"workerCount":2,"keepWarm":true,"zone":"west","unset":null}}`
+	client, requests := newFakeAPI(t, map[string]string{"GET " + settingsPath: response})
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		reset   bool
+		want    string
+		lookups int
+	}{
+		{"NewTypes", []string{"workerCount=3", "keepWarm=false", "zone=123"}, false, `{"keepWarm":false,"workerCount":3,"zone":"123"}`, 1},
+		{"Reset", []string{"port", "protocol", "requestTimeout"}, true, `{"port":null,"protocol":null,"requestTimeout":null}`, 0},
+		{"ResetNew", []string{"zone", "unset"}, true, `{"unset":null,"zone":null}`, 1},
+		{"NoType", []string{"unset=42"}, false, "", 1},
+		{"BadReset", []string{"port=8081"}, true, "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := len(*requests)
+			patch, err := parseSettings(tc.args, tc.reset, func() (*api.SettingsView, error) {
+				return client.ServiceSettings("p", "s")
+			})
+			if n := len(*requests) - before; n != tc.lookups {
+				t.Errorf("lookups = %d, want %d", n, tc.lookups)
+			}
+			if tc.want == "" {
+				if err == nil || classify(err, kindFailed) != kindInvalid {
+					t.Fatalf("got %v, want invalid", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(patch)
+			if err != nil || string(got) != tc.want {
+				t.Errorf("patch = %s, %v, want %s", got, err, tc.want)
 			}
 		})
 	}

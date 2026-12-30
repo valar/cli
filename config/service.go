@@ -65,12 +65,15 @@ type BuildConfig struct {
 }
 
 type DeploymentConfig struct {
-	Skip        bool                `yaml:"skip" json:"skip" doc:"Build without deploying."`
-	Environment []EnvironmentConfig `yaml:"environment" json:"environment" doc:"Deprecated: runtime variables are stored by the platform, see 'valar env'. Move them with 'valar env import'."`
-	CPU         *int                `yaml:"cpu,omitempty" json:"cpu,omitempty" doc:"Requested CPU in millicores, 100 to 2000 in steps of 100; the platform's default is 1000. Applied before each deploying push."`
-	Memory      *int                `yaml:"memory,omitempty" json:"memory,omitempty" doc:"Requested memory in MiB, 128 to 4096; the platform's default is 1024. Applied before each deploying push."`
-	HTTP        *bool               `yaml:"http,omitempty" json:"http,omitempty" doc:"Whether the service serves HTTP; the platform's default is true. Applied before each deploying push."`
-	MinRunning  *int                `yaml:"minRunning,omitempty" json:"minRunning,omitempty" doc:"Instances that are never paused; the platform's default is 0. Applied before each deploying push."`
+	Skip           bool                `yaml:"skip" json:"skip" doc:"Build without deploying."`
+	Environment    []EnvironmentConfig `yaml:"environment" json:"environment" doc:"Deprecated: runtime variables are stored by the platform, see 'valar env'. Move them with 'valar env import'."`
+	CPU            *int                `yaml:"cpu,omitempty" json:"cpu,omitempty" doc:"Requested CPU in millicores, 100 to 2000 in steps of 100; the platform's default is 1000. Applied before each deploying push."`
+	Memory         *int                `yaml:"memory,omitempty" json:"memory,omitempty" doc:"Requested memory in MiB, 128 to 4096; the platform's default is 1024. Applied before each deploying push."`
+	HTTP           *bool               `yaml:"http,omitempty" json:"http,omitempty" doc:"Whether the service serves HTTP; the platform's default is true. Applied before each deploying push."`
+	MinRunning     *int                `yaml:"minRunning,omitempty" json:"minRunning,omitempty" doc:"Instances that are never paused; the platform's default is 0. Applied before each deploying push."`
+	Port           *int                `yaml:"port,omitempty" json:"port,omitempty" doc:"Service port, overriding the image's port. Applied before each deploying push."`
+	Protocol       *string             `yaml:"protocol,omitempty" json:"protocol,omitempty" doc:"Service protocol, http1 (default) or h2c on supported platforms. Applied before each deploying push."`
+	RequestTimeout *int                `yaml:"requestTimeout,omitempty" json:"requestTimeout,omitempty" doc:"Request timeout in seconds, 1 to 300; the platform's default is 10. Applied before each deploying push."`
 }
 
 // Settings returns the service settings the file declares, or nil.
@@ -90,6 +93,15 @@ func (d *DeploymentConfig) Settings() map[string]any {
 	}
 	if d.MinRunning != nil {
 		settings["minRunning"] = *d.MinRunning
+	}
+	if d.Port != nil {
+		settings["port"] = *d.Port
+	}
+	if d.Protocol != nil {
+		settings["protocol"] = *d.Protocol
+	}
+	if d.RequestTimeout != nil {
+		settings["requestTimeout"] = *d.RequestTimeout
 	}
 	if len(settings) == 0 {
 		return nil

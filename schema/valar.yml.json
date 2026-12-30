@@ -122,6 +122,27 @@
             "null"
           ]
         },
+        "port": {
+          "description": "Service port, overriding the image's port. Applied before each deploying push.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "protocol": {
+          "description": "Service protocol, http1 (default) or h2c on supported platforms. Applied before each deploying push.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "requestTimeout": {
+          "description": "Request timeout in seconds, 1 to 300; the platform's default is 10. Applied before each deploying push.",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "skip": {
           "description": "Build without deploying.",
           "type": "boolean"

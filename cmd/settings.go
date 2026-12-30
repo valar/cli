@@ -1,9 +1,11 @@
 package cmd
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -15,9 +17,13 @@ import (
 	"github.com/valar/cli/config"
 )
 
-var settingNames = []string{api.SettingCPU, api.SettingMemory, api.SettingHTTP, api.SettingMinRunning}
+// The zero value gives the expected type without encoding platform defaults.
+var settingTypes = map[string]any{
+	api.SettingCPU: 0, api.SettingMemory: 0, api.SettingHTTP: false, api.SettingMinRunning: 0,
+	api.SettingPort: 0, api.SettingProtocol: "", api.SettingRequestTimeout: 0,
+}
 
-const raiseHint = "Raising cpu, memory or minRunning needs a token with full access (scope all), and the project's budget caps what its services request; 'valar service settings' shows the budget."
+const raiseHint = "Raising cpu, memory, minRunning or requestTimeout needs a token with full access (scope all), and the project's budget caps what its services request; 'valar service settings' shows the budget."
 
 // settingsRefusal adds a hint to a settings change the server refused for
 // scope or budget. Its exit code stays that of the response.
@@ -51,10 +57,12 @@ var serviceSettingsCmd = &cobra.Command{
 	Short: "Show the service's settings, which of them were set, and their limits.",
 	Long: `Show the service's settings, which of them were set, and their limits.
 
-cpu is in millicores and memory in MiB. Settings that were not set have the
-platform's default. A change takes effect with the next deployment, which pins
-the settings it runs with. Raising cpu, memory or minRunning needs a token with
-full access, within the project's budget.`,
+cpu is in millicores, memory in MiB and requestTimeout in seconds (1-300).
+port overrides the image's port. protocol is http1 or h2c on platforms that
+support it. Unset settings use the platform defaults. A change takes effect
+with the next deployment, which pins the settings it runs with. Raising cpu,
+memory, minRunning or requestTimeout needs a token with full access, within
+the project's budget.`,
 	Args: cobra.MaximumNArgs(1),
 	Run: runAndHandle(func(cmd *cobra.Command, args []string) error {
 		if len(args) == 1 {
@@ -74,14 +82,10 @@ full access, within the project's budget.`,
 
 var serviceSettingsSetCmd = &cobra.Command{
 	Use:   "set name=value...",
-	Short: "Change settings, such as cpu=500 memory=2048.",
+	Short: "Change settings, such as port=8080 protocol=http1 requestTimeout=60.",
 	Args:  cobra.MinimumNArgs(1),
 	Run: runAndHandle(func(cmd *cobra.Command, args []string) error {
-		patch, err := parseSettingAssignments(args)
-		if err != nil {
-			return err
-		}
-		return patchSettings(patch)
+		return patchSettings(args, false)
 	}),
 }
 
@@ -90,14 +94,7 @@ var serviceSettingsResetCmd = &cobra.Command{
 	Short: "Reset settings to the platform's defaults.",
 	Args:  cobra.MinimumNArgs(1),
 	Run: runAndHandle(func(cmd *cobra.Command, args []string) error {
-		patch := api.SettingsPatch{}
-		for _, name := range args {
-			if !slices.Contains(settingNames, name) {
-				return unknownSetting(name)
-			}
-			patch[name] = nil
-		}
-		return patchSettings(patch)
+		return patchSettings(args, true)
 	}),
 }
 
@@ -113,10 +110,27 @@ func settingsTarget() (*api.Client, *config.ValidatedServiceConfig, error) {
 	return client, cfg, nil
 }
 
-func patchSettings(patch api.SettingsPatch) error {
-	client, cfg, err := settingsTarget()
+func patchSettings(args []string, reset bool) error {
+	// Validate known arguments before opening a connection. If discovery
+	// needs a client, reuse it for the patch.
+	var client *api.Client
+	var cfg *config.ValidatedServiceConfig
+	patch, err := parseSettings(args, reset, func() (*api.SettingsView, error) {
+		var err error
+		client, cfg, err = settingsTarget()
+		if err != nil {
+			return nil, err
+		}
+		return client.ServiceSettings(cfg.Project(), cfg.Service())
+	})
 	if err != nil {
 		return err
+	}
+	if client == nil {
+		client, cfg, err = settingsTarget()
+		if err != nil {
+			return err
+		}
 	}
 	view, err := client.PatchSettings(cfg.Project(), cfg.Service(), patch)
 	if err != nil {
@@ -126,37 +140,68 @@ func patchSettings(patch api.SettingsPatch) error {
 }
 
 func unknownSetting(name string) error {
-	return newError(kindInvalid, "unknown setting %q, known settings are %s", name, strings.Join(settingNames, ", "))
+	return newError(kindInvalid, "unknown setting %q, known settings are %s", name, strings.Join(slices.Sorted(maps.Keys(settingTypes)), ", "))
 }
 
-// parseSettingAssignments reads name=value arguments: integers, and true or
-// false for http.
-func parseSettingAssignments(args []string) (api.SettingsPatch, error) {
+// parseSettings discovers new setting names and types only when needed.
+// Known settings still need just one PATCH. For new settings, use the
+// server's type rather than guessing whether e.g. "123" is a string.
+func parseSettings(args []string, reset bool, lookup func() (*api.SettingsView, error)) (api.SettingsPatch, error) {
 	patch := api.SettingsPatch{}
+	var view *api.SettingsView
 	for _, arg := range args {
 		name, value, ok := strings.Cut(arg, "=")
-		if !ok {
+		if !reset && !ok {
 			return nil, newError(kindInvalid, "%q is not name=value", arg)
 		}
-		if !slices.Contains(settingNames, name) {
+		if reset && ok {
+			return nil, newError(kindInvalid, "reset expects a setting name, got %q", arg)
+		}
+		if name == "" {
 			return nil, unknownSetting(name)
 		}
 		if _, dup := patch[name]; dup {
 			return nil, newError(kindInvalid, "%s is given twice", name)
 		}
-		if name == api.SettingHTTP {
-			b, err := strconv.ParseBool(value)
-			if err != nil {
-				return nil, newError(kindInvalid, "http must be true or false")
+		sample, known := settingTypes[name]
+		if !known {
+			if view == nil {
+				var err error
+				view, err = lookup()
+				if err != nil {
+					return nil, err
+				}
 			}
-			patch[name] = b
+			raw, found := view.Settings.Extra[name]
+			if !found {
+				return nil, unknownSetting(name)
+			}
+			if err := json.Unmarshal(raw, &sample); err != nil {
+				return nil, err
+			}
+		}
+		if reset {
+			patch[name] = nil
 			continue
 		}
-		n, err := strconv.Atoi(value)
-		if err != nil {
-			return nil, newError(kindInvalid, "%s must be an integer", name)
+		switch sample.(type) {
+		case string:
+			patch[name] = value
+		case bool:
+			b, err := strconv.ParseBool(value)
+			if err != nil {
+				return nil, newError(kindInvalid, "%s must be true or false", name)
+			}
+			patch[name] = b
+		case int, float64:
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return nil, newError(kindInvalid, "%s must be an integer", name)
+			}
+			patch[name] = n
+		default:
+			return nil, newError(kindInvalid, "cannot infer the type of setting %q", name)
 		}
-		patch[name] = n
 	}
 	return patch, nil
 }
@@ -168,19 +213,37 @@ func printSettings(w io.Writer, view *api.SettingsView) error {
 		s, l := view.Settings, view.Limits
 		tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "SETTING\tVALUE\tSOURCE\tBOUNDS")
-		for _, row := range []struct {
-			name, value, bound string
-		}{
-			{api.SettingCPU, strconv.Itoa(s.CPU), boundText(l.CPU, "millicores")},
-			{api.SettingMemory, strconv.Itoa(s.Memory), boundText(l.Memory, "MiB")},
-			{api.SettingHTTP, strconv.FormatBool(s.HTTP), ""},
-			{api.SettingMinRunning, strconv.Itoa(s.MinRunning), boundText(l.MinRunning, "")},
-		} {
+		row := func(name, value, bound string) {
 			source := "default"
-			if slices.Contains(view.Explicit, row.name) {
+			if slices.Contains(view.Explicit, name) {
 				source = "set"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", row.name, row.value, source, row.bound)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", name, value, source, bound)
+		}
+		row(api.SettingCPU, strconv.Itoa(s.CPU), boundText(l.CPU, "millicores"))
+		row(api.SettingMemory, strconv.Itoa(s.Memory), boundText(l.Memory, "MiB"))
+		row(api.SettingHTTP, strconv.FormatBool(s.HTTP), "")
+		row(api.SettingMinRunning, strconv.Itoa(s.MinRunning), boundText(l.MinRunning, ""))
+		if s.Port != nil {
+			row(api.SettingPort, strconv.Itoa(*s.Port), boundText(l.Port, ""))
+		} else if _, present := s.Extra[api.SettingPort]; present {
+			row(api.SettingPort, "auto", boundText(l.Port, ""))
+		}
+		if s.Protocol != "" {
+			row(api.SettingProtocol, s.Protocol, "")
+		}
+		if s.RequestTimeout != 0 {
+			row(api.SettingRequestTimeout, strconv.Itoa(s.RequestTimeout), boundText(l.RequestTimeout, "seconds"))
+		}
+		for _, name := range slices.Sorted(maps.Keys(s.Extra)) {
+			if name == api.SettingPort {
+				continue
+			}
+			value := string(s.Extra[name])
+			if unquoted, err := strconv.Unquote(value); err == nil && !strings.ContainsAny(unquoted, "\t\r\n") {
+				value = unquoted
+			}
+			row(name, value, "")
 		}
 		tw.Flush()
 		if b := l.Budget; b != nil {
